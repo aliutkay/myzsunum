@@ -1,20 +1,19 @@
 #pragma once
 
-#include <string>                        // for param
-#include <cstddef>                       // for size_t definition
+#include <string>
+#include <cstddef>
 
-#include <SDL.h>
-#include <SDL_net.h>
+#include <QtGlobal>
 
+class QUdpSocket;
+class QHostAddress;
 
 namespace Example
 {
    /// the value for a typical ethernet connection's maximum transfer unit.
    const unsigned int MTU_SIZE = 1500;
 
-   /// makes a multicast connection to support DIS networks.
-   /// requires the HawkNL socket library.
-   /// http://www.hawksoft.com/hawknl/
+   /// UDP connection (Qt implementation)
    class Connection
    {
    public:
@@ -23,17 +22,17 @@ namespace Example
 
       void Send(const char* buf, size_t numbytes);
 
-      /// allocates buf with size numbytes.
-      /// @param buf the buffer to be written to with network bytes
-      /// @param numbytes the maximum index used for the buffer (buf)
-      /// @return the number of bytes read from the connection
+      /// @param buf caller-allocated buffer (should be >= MTU_SIZE)
+      /// @return the number of bytes read from the connection (0 if none)
       size_t Receive(char* buf);
 
    private:
-      void HandleError();
+      void HandleError(const char* where);
 
-      UDPsocket mSocket;
-      IPaddress mAddr;
+      QUdpSocket* mSocket = nullptr;
+      // SDLNet_ResolveHost karşılığı
+      // (host + port'u saklıyoruz; send'de hedef burası)
+      QString     mHostStr;
+      quint16     mPort = 0;
    };
 }
-
