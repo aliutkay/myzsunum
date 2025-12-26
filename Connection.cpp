@@ -1,9 +1,5 @@
-// specific for the example (Qt-ported versions)
-#include "Connection.h"
-#include "Utils.h"
-#include "Timer.h"
-
-// the DIS library usage
+// specific for the example
+#include "Utils.h"      // Example::ToType, DegreesToRadians, TimedAlert, Dynamics vs.
 #include <dis6/EntityStatePdu.h>
 #include <dis6/DetonationPdu.h>
 #include <dis6/utils/DataStream.h>
@@ -12,6 +8,9 @@
 #include <dis6/utils/Conversion.h>
 
 #include <QCoreApplication>
+#include <QUdpSocket>
+#include <QHostAddress>
+#include <QElapsedTimer>
 #include <QThread>
 
 #include <iostream>
@@ -64,6 +63,8 @@ namespace Example
       DRM_FVB,
    };
 }
+
+// ---- same helper functions (unchanged DIS logic) ----
 
 void init_entities(DIS::EntityStatePdu& friendly0,
                    DIS::EntityStatePdu& friendly1,
@@ -254,71 +255,86 @@ void UpdateTank(DIS::EntityStatePdu& tank, Example::TankDynamics& dynamics, doub
 
 int main(int argc, char* argv[])
 {
-   QCoreApplication app(argc, argv);
+   QCoreApplication app(argc, argv); // Qt network için güvenli başlangıç
 
    unsigned int port(62040);
    std::string ip("224.0.0.1");
-   if (argc > 2)
+   if( argc > 2 )
    {
-      port = Example::ToType<unsigned int>(argv[1]);
+      port = Example::ToType<unsigned int>( argv[1] );
       ip = argv[2];
    }
 
-   // --- Qt-ported Connection (senin çevirdiğin sınıf) ---
-   Example::Connection multicast;
-   multicast.Connect(port, ip, false);
+   const quint16 port16 = static_cast<quint16>(port);
+   const QHostAddress destAddr(QString::fromStdString(ip));
 
-   DIS::DataStream buffer(DIS::BIG);
+   // --- Qt UDP socket (Connection yerine) ---
+   QUdpSocket udp;
+
+   // SDL örneğinde listen=false idi. Yine de çoğu sistemde gönderim için bind şart değil;
+   // ama davranışı sabitlemek için ephemeral bind yapıyoruz.
+   // (Ambiguous bind hatasına girmemek için 3 parametreli çağrı)
+   if (!udp.bind(QHostAddress(QHostAddress::AnyIPv4),
+                 static_cast<quint16>(0),
+                 QAbstractSocket::DefaultForPlatform))
+   {
+      std::cerr << "bind failed: " << udp.errorString().toStdString() << std::endl;
+      return 1;
+   }
+
+   DIS::DataStream buffer( DIS::BIG );
 
    DIS::EntityStatePdu enemy;
    DIS::EntityStatePdu friendly[2];
-   init_entities(friendly[0], friendly[1], enemy);
+   init_entities( friendly[0], friendly[1], enemy );
 
    DIS::DetonationPdu tank_round;
-   init_effects(tank_round, friendly[0].getEntityID(), enemy.getEntityID());
+   init_effects( tank_round, friendly[0].getEntityID(), enemy.getEntityID());
 
-   // Dynamics init (aynı)
+   // -- initialize the flight controllers -- //
    Example::Point3d IP;
    IP.x = 50.f; IP.y = 50.f; IP.z = 50.f;
-   Example::HeloFlightDynamics helo_flight_dynamics_0(Example::DegreesToRadians(20.f), 20., IP, 0.);
+   Example::HeloFlightDynamics helo_flight_dynamics_0(Example::DegreesToRadians(20.f),20., IP, 0.);
    IP.x = 75.f; IP.y = 75.f; IP.z = 75.f;
-   Example::HeloFlightDynamics helo_flight_dynamics_1(Example::DegreesToRadians(40.f), 40., IP, 0.);
+   Example::HeloFlightDynamics helo_flight_dynamics_1(Example::DegreesToRadians(40.f),40., IP, 0.);
 
-   Example::TankDynamics tank_dynamics(Example::DegreesToRadians(10.f), Example::DegreesToRadians(20.f));
+   Example::TankDynamics tank_dynamics( Example::DegreesToRadians(10.f), Example::DegreesToRadians(20.f) );
 
-   // --- Qt-ported Timer (senin çevirdiğin sınıf) ---
-   Example::Timer timer;
-   timer.Update();
+   // --- Qt timer (Timer yerine) ---
+   QElapsedTimer t;
+   t.start();
 
-   double sim_time = 0.0;
-   double dt = 0.0;
+   auto nowSeconds = [&]() -> double {
+      return static_cast<double>(t.elapsed()) / 1000.0;
+   };
+
+   double sim_time = 0;
+   double dt = 0;
    unsigned int frame_stamp = 0;
 
    Example::TimedAlert isDetonationReady(10.0);
    Example::TimedAlert isTimeToPrintStatistics(5.0);
 
-   double last_time = timer.GetSeconds();
+   double last_time = nowSeconds();
 
    while (true)
    {
-      timer.Update();
-      const double current_time = timer.GetSeconds();
-
+      const double current_time = nowSeconds();
       dt = current_time - last_time;
       sim_time += dt;
       last_time = current_time;
 
-      UpdateHelo(friendly[0], helo_flight_dynamics_0, dt, frame_stamp);
-      UpdateHelo(friendly[1], helo_flight_dynamics_1, dt, frame_stamp);
-      UpdateTank(enemy, tank_dynamics, dt, frame_stamp);
+      UpdateHelo( friendly[0], helo_flight_dynamics_0, dt, frame_stamp );
+      UpdateHelo( friendly[1], helo_flight_dynamics_1, dt, frame_stamp );
+      UpdateTank( enemy, tank_dynamics, dt, frame_stamp );
 
-      friendly[0].marshal(buffer);
-      friendly[1].marshal(buffer);
-      enemy.marshal(buffer);
+      friendly[0].marshal( buffer );
+      friendly[1].marshal( buffer );
+      enemy.marshal( buffer );
 
       if (isDetonationReady(dt))
       {
-         tank_round.marshal(buffer);
+         tank_round.marshal( buffer );
          std::cout << "detonation!" << std::endl;
       }
 
@@ -329,16 +345,25 @@ int main(int argc, char* argv[])
                    << std::endl;
       }
 
-      // send (Connection::Send Qt->writeDatagram içeriyor)
-      multicast.Send(&buffer[0], buffer.size());
+      // --- send over UDP ---
+      if (!destAddr.isNull()) {
+         const qint64 written = udp.writeDatagram(&buffer[0],
+                                                  static_cast<qint64>(buffer.size()),
+                                                  destAddr,
+                                                  port16);
+         if (written < 0) {
+            std::cerr << "writeDatagram failed: " << udp.errorString().toStdString() << std::endl;
+         }
+      } else {
+         std::cerr << "Invalid destination address: " << ip << std::endl;
+      }
 
       buffer.clear();
       frame_stamp++;
 
-      // Example::sleep SDL ise bağımlılık yapmasın diye Qt sleep:
+      // Example::sleep(10000) yerine:
       QThread::msleep(10000);
    }
 
-   multicast.Disconnect();
    return 0;
 }
