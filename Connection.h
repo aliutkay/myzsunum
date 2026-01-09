@@ -1,38 +1,280 @@
+// entity_rate_meter.h
 #pragma once
-
-#include <string>
-#include <cstddef>
-
+#include <QObject>
+#include <QTimer>
+#include <QElapsedTimer>
+#include <QHash>
+#include <QByteArray>
+#include <QtEndian>
+#include <QVector>
 #include <QtGlobal>
 
-class QUdpSocket;
-class QHostAddress;
+class EntityRateMeter : public QObject {
+    Q_OBJECT
+public:
+    struct Rates {
+        double instHz = 0.0;   // son K aralığın ortalamasından: 1/mean(dt)
+        double avgHz  = 0.0;   // tüm ömür: (count-1) / (last-first)
+        quint64 count = 0;     // toplam paket
+    };
+    Q_DECLARE_METATYPE(EntityRateMeter::Rates)
 
-namespace Example
+    explicit EntityRateMeter(int printEveryMs = 1000,
+                             int instWindowIntervals = 5, // K: anlık için son kaç aralık?
+                             QObject* parent=nullptr)
+        : QObject(parent),
+          m_printEveryMs(printEveryMs),
+          m_instK(qMax(1, instWindowIntervals)) {}
+
+public slots:
+    void start() {
+        if (m_timer) return;
+
+        qRegisterMetaType<QHash<quint16, Rates>>("QHash<quint16, EntityRateMeter::Rates>");
+
+        m_timer = new QTimer(this);
+        m_timer->setInterval(m_printEveryMs);
+        connect(m_timer, &QTimer::timeout, this, &EntityRateMeter::onTick);
+
+        m_clock.start();
+        m_timer->start();
+    }
+
+    void stop() {
+        if (!m_timer) return;
+        m_timer->stop();
+        m_timer->deleteLater();
+        m_timer = nullptr;
+    }
+
+    // UdpReader::datagramReceived buraya bağlanacak
+    void onDatagram(const QByteArray& payload) {
+        bool ok = false;
+        const quint16 entityId = extractEntityId(payload, &ok);
+        if (!ok) { m_badPackets++; return; }
+
+        const qint64 nowNs = nowNanos();
+        auto& st = m_stats[entityId];
+
+        // ilk paket
+        if (st.count == 0) {
+            st.firstNs = nowNs;
+            st.lastNs  = nowNs;
+            st.lastArrivalNs = nowNs;
+            st.count = 1;
+            st.instHz = 0.0;
+            st.avgHz  = 0.0;
+            return;
+        }
+
+        // inter-arrival
+        const qint64 dtNs = nowNs - st.lastArrivalNs;
+        st.lastArrivalNs = nowNs;
+
+        if (dtNs > 0) {
+            st.lastIntervalsNs.push_back(dtNs);
+            if (st.lastIntervalsNs.size() > m_instK)
+                st.lastIntervalsNs.remove(0); // pop_front eşdeğeri
+        }
+
+        st.count++;
+        st.lastNs = nowNs;
+
+        st.instHz = computeInstHz(st.lastIntervalsNs);
+        st.avgHz  = computeAvgHz(st.count, st.firstNs, st.lastNs);
+    }
+
+signals:
+    void ratesUpdated(const QHash<quint16, Rates>& byEntity,
+                      qint64 printPeriodMs,
+                      quint64 badPackets);
+
+private slots:
+    void onTick() {
+        QHash<quint16, Rates> out;
+        out.reserve(m_stats.size());
+
+        for (auto it = m_stats.begin(); it != m_stats.end(); ++it) {
+            Rates r;
+            r.instHz = it.value().instHz;
+            r.avgHz  = it.value().avgHz;
+            r.count  = it.value().count;
+            out.insert(it.key(), r);
+        }
+
+        emit ratesUpdated(out, m_printEveryMs, m_badPackets);
+        m_badPackets = 0;
+    }
+
+private:
+    struct EntityStats {
+        quint64 count = 0;
+
+        qint64 firstNs = 0;
+        qint64 lastNs  = 0;
+
+        qint64 lastArrivalNs = 0;
+
+        QVector<qint64> lastIntervalsNs; // son K inter-arrival
+        double instHz = 0.0;
+        double avgHz  = 0.0;
+    };
+
+    qint64 nowNanos() const {
+        return m_clock.nsecsElapsed();
+    }
+
+    static double computeInstHz(const QVector<qint64>& intervalsNs) {
+        if (intervalsNs.isEmpty()) return 0.0;
+
+        long double sum = 0.0L;
+        for (qint64 v : intervalsNs) sum += (long double)v;
+
+        const long double meanNs = sum / (long double)intervalsNs.size();
+        if (meanNs <= 0.0L) return 0.0;
+
+        return (double)(1.0e9L / meanNs);
+    }
+
+    static double computeAvgHz(quint64 count, qint64 firstNs, qint64 lastNs) {
+        if (count < 2) return 0.0;
+        const qint64 durNs = lastNs - firstNs;
+        if (durNs <= 0) return 0.0;
+
+        const long double durSec = (long double)durNs / 1.0e9L;
+        return (double)((long double)(count - 1) / durSec);
+    }
+
+    // ✅ BURASI SENİN PROTOKOLÜNE GÖRE AYARLANACAK
+    // Şimdilik: entityId, payload’ın ilk 2 byte’ı (big-endian)
+    // SENİN SENARYO (önceki mesajın): entity id 17-18. byte ise:
+    //   if(payload.size() < 18) fail;
+    //   id = qFromBigEndian<quint16>((uchar*)payload.constData() + 16);
+    quint16 extractEntityId(const QByteArray& payload, bool* ok) const {
+        if (payload.size() < 2) { if (ok) *ok=false; return 0; }
+
+        const uchar* p = reinterpret_cast<const uchar*>(payload.constData());
+        const quint16 id = qFromBigEndian<quint16>(p);
+
+        if (ok) *ok=true;
+        return id;
+    }
+
+private:
+    int m_printEveryMs;
+    int m_instK;
+
+    QTimer* m_timer = nullptr;
+    QElapsedTimer m_clock;
+
+    QHash<quint16, EntityStats> m_stats;
+    quint64 m_badPackets = 0;
+};
+
+// udp_worker_context.h
+#pragma once
+#include <QObject>
+#include "udp_reader.h"
+#include "entity_rate_meter.h"
+
+class UdpWorkerContext : public QObject {
+    Q_OBJECT
+public:
+    explicit UdpWorkerContext(quint16 port, int printEveryMs=1000, int instK=5, QObject* parent=nullptr)
+        : QObject(parent), m_port(port)
+    {
+        m_reader = new UdpReader(this);
+        m_meter  = new EntityRateMeter(printEveryMs, instK, this);
+
+        // Reader thread -> Meter thread aynı contextteyse Direct de olur,
+        // ama garanti olsun diye main tarafında Qt::QueuedConnection kullanmanı öneriyorum.
+        connect(m_reader, &UdpReader::datagramReceived, m_meter, &EntityRateMeter::onDatagram);
+
+        connect(m_meter,  &EntityRateMeter::ratesUpdated, this, &UdpWorkerContext::ratesUpdated);
+        connect(m_reader, &UdpReader::errorOccurred,      this, &UdpWorkerContext::errorOccurred);
+    }
+
+public slots:
+    void start() {
+        m_meter->start();
+        m_reader->start(m_port);
+    }
+
+    void stop() {
+        m_reader->stop();
+        m_meter->stop();
+    }
+
+signals:
+    void ratesUpdated(const QHash<quint16, EntityRateMeter::Rates>& byEntity,
+                      qint64 printPeriodMs,
+                      quint64 badPackets);
+    void errorOccurred(const QString& msg);
+
+private:
+    quint16 m_port;
+    UdpReader* m_reader = nullptr;
+    EntityRateMeter* m_meter = nullptr;
+};
+
+
+#include <QCoreApplication>
+#include <QThread>
+#include <QDebug>
+#include <QMetaObject>
+#include <algorithm>
+#include "udp_worker_context.h"
+
+static void printRates(const QHash<quint16, EntityRateMeter::Rates>& byEntity,
+                       qint64 periodMs,
+                       quint64 badPkts)
 {
-   /// the value for a typical ethernet connection's maximum transfer unit.
-   const unsigned int MTU_SIZE = 1500;
+    qDebug().noquote() << "\n=== Rates (" << periodMs << "ms) bad=" << badPkts << "===";
 
-   /// UDP connection (Qt implementation)
-   class Connection
-   {
-   public:
-      void Connect(unsigned int port, const std::string& host, bool listen);
-      void Disconnect();
+    QList<quint16> keys = byEntity.keys();
+    std::sort(keys.begin(), keys.end());
 
-      void Send(const char* buf, size_t numbytes);
-
-      /// @param buf caller-allocated buffer (should be >= MTU_SIZE)
-      /// @return the number of bytes read from the connection (0 if none)
-      size_t Receive(char* buf);
-
-   private:
-      void HandleError(const char* where);
-
-      QUdpSocket* mSocket = nullptr;
-      // SDLNet_ResolveHost karşılığı
-      // (host + port'u saklıyoruz; send'de hedef burası)
-      QString     mHostStr;
-      quint16     mPort = 0;
-   };
+    for (quint16 id : keys) {
+        const auto r = byEntity.value(id);
+        qDebug().noquote()
+            << QString("Entity %1 | inst=%2 Hz | avg=%3 Hz | count=%4")
+                   .arg(id)
+                   .arg(r.instHz, 0, 'f', 2)
+                   .arg(r.avgHz,  0, 'f', 2)
+                   .arg(r.count);
+    }
 }
+
+int main(int argc, char *argv[]) {
+    QCoreApplication a(argc, argv);
+
+    const quint16 port = 5000;
+
+    auto* th  = new QThread(&a);
+    auto* ctx = new UdpWorkerContext(port, /*printEveryMs*/1000, /*instK*/5);
+    ctx->moveToThread(th);
+
+    QObject::connect(th, &QThread::started, ctx, &UdpWorkerContext::start, Qt::QueuedConnection);
+
+    QObject::connect(ctx, &UdpWorkerContext::ratesUpdated,
+                     [](const QHash<quint16, EntityRateMeter::Rates>& byEntity,
+                        qint64 periodMs,
+                        quint64 badPkts){
+        printRates(byEntity, periodMs, badPkts);
+    });
+
+    QObject::connect(ctx, &UdpWorkerContext::errorOccurred,
+                     [](const QString& msg){ qWarning() << msg; });
+
+    QObject::connect(th, &QThread::finished, ctx, &QObject::deleteLater);
+
+    QObject::connect(&a, &QCoreApplication::aboutToQuit, [&](){
+        QMetaObject::invokeMethod(ctx, "stop", Qt::BlockingQueuedConnection);
+        th->quit();
+        th->wait();
+    });
+
+    th->start();
+    return a.exec();
+}
+
