@@ -1,3 +1,86 @@
+// udp_worker_context.h
+#pragma once
+#include <QObject>
+#include <QTimer>
+#include "udp_reader.h"
+#include "entity_rate_meter.h"
+
+class UdpWorkerContext : public QObject {
+    Q_OBJECT
+public:
+    explicit UdpWorkerContext(quint16 port,
+                              const QVector<int>& windowsMs,
+                              int minSamples,
+                              int printEveryMs = 1000,   // ✅ konsol basma aralığı
+                              QObject* parent=nullptr)
+        : QObject(parent), m_port(port), m_printEveryMs(printEveryMs)
+    {
+        m_reader = new UdpReader(this);
+        m_meter  = new EntityRateMeter(windowsMs, minSamples, this);
+
+        connect(m_reader, &UdpReader::datagramReceived,
+                m_meter,  &EntityRateMeter::onDatagram,
+                Qt::DirectConnection);
+
+        // ✅ Meter çıktısını cache'le
+        connect(m_meter,  &EntityRateMeter::reportReady,
+                this,     &UdpWorkerContext::onReportReady,
+                Qt::DirectConnection);
+
+        connect(m_reader, &UdpReader::errorOccurred,
+                this,     &UdpWorkerContext::errorOccurred,
+                Qt::DirectConnection);
+
+        // ✅ Print timer
+        m_printTimer = new QTimer(this);
+        m_printTimer->setInterval(m_printEveryMs);
+        connect(m_printTimer, &QTimer::timeout, this, &UdpWorkerContext::flushReport);
+    }
+
+public slots:
+    void start() {
+        m_meter->start();
+        m_reader->start(m_port);
+        m_printTimer->start();
+    }
+
+    void stop() {
+        m_printTimer->stop();
+        m_reader->stop();
+        m_meter->stop();
+    }
+
+signals:
+    void reportReady(const QString& reportText, quint64 badPackets);
+    void errorOccurred(const QString& msg);
+
+private slots:
+    void onReportReady(const QString& reportText, quint64 badPackets) {
+        m_lastReport = reportText;
+        m_lastBad = badPackets;
+        m_hasReport = true;
+    }
+
+    void flushReport() {
+        if (!m_hasReport) return;
+        emit reportReady(m_lastReport, m_lastBad);
+        m_hasReport = false; // istersen false, istersen true bırak (son rapor hep basılsın)
+    }
+
+private:
+    quint16 m_port;
+    int m_printEveryMs;
+
+    UdpReader* m_reader = nullptr;
+    EntityRateMeter* m_meter = nullptr;
+
+    QTimer* m_printTimer = nullptr;
+
+    QString m_lastReport;
+    quint64 m_lastBad = 0;
+    bool m_hasReport = false;
+};
+
 // entity_rate_meter.h
 #pragma once
 #include <QObject>
