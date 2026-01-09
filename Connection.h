@@ -1,3 +1,163 @@
+#pragma once
+#include <QObject>
+#include <QTimer>
+#include <QElapsedTimer>
+#include <QHash>
+#include <QByteArray>
+#include <QtEndian>
+#include <QVector>
+#include <QtGlobal>
+
+// ✅ 1) Struct'ı GLOBAL SCOPE'a taşı
+struct EntityRates {
+    double instHz = 0.0;
+    double avgHz  = 0.0;
+    quint64 count = 0;
+};
+
+// ✅ 2) Q_DECLARE_METATYPE de GLOBAL SCOPE'da olsun
+Q_DECLARE_METATYPE(EntityRates)
+Q_DECLARE_METATYPE(QHash<quint16, EntityRates>)
+
+class EntityRateMeter : public QObject {
+    Q_OBJECT
+public:
+    explicit EntityRateMeter(int printEveryMs = 1000,
+                             int instWindowIntervals = 5,
+                             QObject* parent=nullptr)
+        : QObject(parent),
+          m_printEveryMs(printEveryMs),
+          m_instK(qMax(1, instWindowIntervals)) {}
+
+public slots:
+    void start() {
+        if (m_timer) return;
+
+        // QueuedConnection ile thread arası yollayacaksan bu da iyi:
+        qRegisterMetaType<QHash<quint16, EntityRates>>("QHash<quint16, EntityRates>");
+        qRegisterMetaType<EntityRates>("EntityRates");
+
+        m_timer = new QTimer(this);
+        m_timer->setInterval(m_printEveryMs);
+        connect(m_timer, &QTimer::timeout, this, &EntityRateMeter::onTick);
+
+        m_clock.start();
+        m_timer->start();
+    }
+
+    void stop() {
+        if (!m_timer) return;
+        m_timer->stop();
+        m_timer->deleteLater();
+        m_timer = nullptr;
+    }
+
+    void onDatagram(const QByteArray& payload) {
+        bool ok = false;
+        const quint16 entityId = extractEntityId(payload, &ok);
+        if (!ok) { m_badPackets++; return; }
+
+        const qint64 nowNs = nowNanos();
+        auto& st = m_stats[entityId];
+
+        if (st.count == 0) {
+            st.firstNs = nowNs;
+            st.lastNs  = nowNs;
+            st.lastArrivalNs = nowNs;
+            st.count = 1;
+            st.instHz = 0.0;
+            st.avgHz  = 0.0;
+            return;
+        }
+
+        const qint64 dtNs = nowNs - st.lastArrivalNs;
+        st.lastArrivalNs = nowNs;
+
+        if (dtNs > 0) {
+            st.lastIntervalsNs.push_back(dtNs);
+            if (st.lastIntervalsNs.size() > m_instK)
+                st.lastIntervalsNs.remove(0);
+        }
+
+        st.count++;
+        st.lastNs = nowNs;
+
+        st.instHz = computeInstHz(st.lastIntervalsNs);
+        st.avgHz  = computeAvgHz(st.count, st.firstNs, st.lastNs);
+    }
+
+signals:
+    // ✅ 3) Sinyal artık EntityRates kullanıyor
+    void ratesUpdated(const QHash<quint16, EntityRates>& byEntity,
+                      qint64 printPeriodMs,
+                      quint64 badPackets);
+
+private slots:
+    void onTick() {
+        QHash<quint16, EntityRates> out;
+        out.reserve(m_stats.size());
+
+        for (auto it = m_stats.begin(); it != m_stats.end(); ++it) {
+            EntityRates r;
+            r.instHz = it.value().instHz;
+            r.avgHz  = it.value().avgHz;
+            r.count  = it.value().count;
+            out.insert(it.key(), r);
+        }
+
+        emit ratesUpdated(out, m_printEveryMs, m_badPackets);
+        m_badPackets = 0;
+    }
+
+private:
+    struct EntityStats {
+        quint64 count = 0;
+        qint64 firstNs = 0;
+        qint64 lastNs  = 0;
+        qint64 lastArrivalNs = 0;
+        QVector<qint64> lastIntervalsNs;
+        double instHz = 0.0;
+        double avgHz  = 0.0;
+    };
+
+    qint64 nowNanos() const { return m_clock.nsecsElapsed(); }
+
+    static double computeInstHz(const QVector<qint64>& intervalsNs) {
+        if (intervalsNs.isEmpty()) return 0.0;
+        long double sum = 0.0L;
+        for (qint64 v : intervalsNs) sum += (long double)v;
+        const long double meanNs = sum / (long double)intervalsNs.size();
+        if (meanNs <= 0.0L) return 0.0;
+        return (double)(1.0e9L / meanNs);
+    }
+
+    static double computeAvgHz(quint64 count, qint64 firstNs, qint64 lastNs) {
+        if (count < 2) return 0.0;
+        const qint64 durNs = lastNs - firstNs;
+        if (durNs <= 0) return 0.0;
+        const long double durSec = (long double)durNs / 1.0e9L;
+        return (double)((long double)(count - 1) / durSec);
+    }
+
+    quint16 extractEntityId(const QByteArray& payload, bool* ok) const {
+        if (payload.size() < 2) { if (ok) *ok=false; return 0; }
+        const uchar* p = reinterpret_cast<const uchar*>(payload.constData());
+        const quint16 id = qFromBigEndian<quint16>(p);
+        if (ok) *ok=true;
+        return id;
+    }
+
+private:
+    int m_printEveryMs;
+    int m_instK;
+
+    QTimer* m_timer = nullptr;
+    QElapsedTimer m_clock;
+
+    QHash<quint16, EntityStats> m_stats;
+    quint64 m_badPackets = 0;
+};
+
 // entity_rate_meter.h
 #pragma once
 #include <QObject>
