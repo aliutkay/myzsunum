@@ -1,3 +1,333 @@
+// entity_rate_meter.h  (FINAL)
+// - Multi-window avg based on user windows (e.g. 100,1000,10000 ms)
+// - Entity window assignment uses requiredMs = minSamples * periodEstMs
+// - periodEstMs:
+//    * if currently assigned & enough samples (N>=2): derived from avg in that window
+//    * else: fallback to instant period (dt or stale)
+// - Instant Hz rule (as you requested):
+//    * normally from dt=lastIntervalMs
+//    * if staleMs > dtMs -> use staleMs (decay) instead
+// - If an entity "drops out" of any window, it is printed in "instant only" section,
+//   and period is recomputed from instant fallback (NOT stuck).
+// - Dropped entities line ends with: "last signal Xms ago"
+
+#pragma once
+#include <QObject>
+#include <QTimer>
+#include <QElapsedTimer>
+#include <QHash>
+#include <QByteArray>
+#include <QtEndian>
+
+#include <QVector>
+#include <QString>
+#include <algorithm>
+#include <deque>
+#include <climits>
+
+class EntityRateMeter : public QObject {
+    Q_OBJECT
+public:
+    explicit EntityRateMeter(const QVector<int>& windowsMs,
+                             int minSamples,
+                             QObject* parent=nullptr)
+        : QObject(parent),
+          m_minSamples(std::max(1, minSamples))
+    {
+        setWindows(windowsMs);
+    }
+
+public slots:
+    void start() {
+        if (m_timer) return;
+
+        if (m_windowsMs.isEmpty()) {
+            m_minWindowMs = 1000;
+            m_maxWindowMs = 1000;
+        }
+
+        m_timer = new QTimer(this);
+        m_timer->setInterval(m_minWindowMs); // refresh = smallest window
+        connect(m_timer, &QTimer::timeout, this, &EntityRateMeter::onTick);
+
+        m_clock.start();
+        m_timer->start();
+    }
+
+    void stop() {
+        if (!m_timer) return;
+        m_timer->stop();
+        m_timer->deleteLater();
+        m_timer = nullptr;
+    }
+
+    void setWindows(const QVector<int>& windowsMs) {
+        m_windowsMs = windowsMs;
+
+        m_windowsMs.erase(std::remove_if(m_windowsMs.begin(), m_windowsMs.end(),
+                                         [](int v){ return v <= 0; }),
+                          m_windowsMs.end());
+        std::sort(m_windowsMs.begin(), m_windowsMs.end());
+        m_windowsMs.erase(std::unique(m_windowsMs.begin(), m_windowsMs.end()), m_windowsMs.end());
+
+        if (!m_windowsMs.isEmpty()) {
+            m_minWindowMs = m_windowsMs.front();
+            m_maxWindowMs = m_windowsMs.back();
+        }
+
+        if (m_timer) m_timer->setInterval(m_minWindowMs);
+    }
+
+    void setMinSamples(int minSamples) {
+        m_minSamples = std::max(1, minSamples);
+    }
+
+    // Connect UdpReader::datagramReceived here
+    void onDatagram(const QByteArray& payload) {
+        bool ok = false;
+        const quint16 entityId = extractEntityId(payload, &ok);
+        if (!ok) { m_badPackets++; return; }
+
+        const qint64 nowMs = nowMillis();
+        auto& st = m_entities[entityId];
+
+        // dt = time between last two signals
+        if (st.hasLast) {
+            st.lastIntervalMs = nowMs - st.lastArrivalMs;
+            if (st.lastIntervalMs < 0) st.lastIntervalMs = 0;
+        } else {
+            st.hasLast = true;
+        }
+
+        st.lastArrivalMs = nowMs;
+
+        // timestamps for avg
+        st.arrivalsMs.push_back(nowMs);
+        trimOld(st, nowMs);
+    }
+
+signals:
+    void reportReady(const QString& reportText, quint64 badPackets);
+
+private slots:
+    void onTick() {
+        const qint64 nowMs = nowMillis();
+
+        QHash<int, QVector<QString>> linesByWindow;
+        for (int w : m_windowsMs) linesByWindow.insert(w, {});
+        QVector<QString> noWindowLines;
+
+        QList<quint16> ids = m_entities.keys();
+        std::sort(ids.begin(), ids.end());
+
+        for (quint16 id : ids) {
+            auto& st = m_entities[id];
+
+            // --- compute stale and dt ---
+            qint64 staleMs = -1;
+            if (st.hasLast) {
+                staleMs = nowMs - st.lastArrivalMs;
+                if (staleMs < 0) staleMs = 0;
+            }
+            const qint64 dtMs = st.lastIntervalMs;
+
+            // Instant period fallback for window selection / display
+            qint64 instantPeriodMs = -1;
+            if (dtMs > 0) instantPeriodMs = dtMs;
+            else if (staleMs >= 0) instantPeriodMs = staleMs;
+
+            // Instant Hz (your rule): denom = dt, unless stale > dt -> denom = stale
+            auto computeInstantHz = [&](double& outHz) -> bool {
+                if (!st.hasLast) return false;
+
+                if (dtMs > 0 && staleMs >= 0) {
+                    const qint64 denomMs = (staleMs > dtMs) ? staleMs : dtMs;
+                    outHz = (denomMs > 0) ? (1000.0 / double(denomMs)) : 0.0;
+                    return true;
+                }
+                if (staleMs > 0) {
+                    outHz = 1000.0 / double(staleMs);
+                    return true;
+                }
+                outHz = 0.0;
+                return true;
+            };
+
+            double instHz = 0.0;
+            const bool hasInstant = computeInstantHz(instHz);
+
+            // --- Period estimate (avg-based if assigned & enough samples; else instant fallback) ---
+            qint64 periodEstMs = -1;
+
+            // 1) If previously assigned, try avg-based period (ONLY if N>=2)
+            if (st.assignedWindowMs > 0) {
+                const int wOld = st.assignedWindowMs;
+                const int nOld = countWithinWindow(st, nowMs, wOld);
+
+                if (nOld >= 2) {
+                    periodEstMs = (qint64)((double(wOld) / double(nOld - 1)) + 0.5);
+                } else {
+                    periodEstMs = -1; // not reliable
+                }
+            }
+
+            // 2) If avg period not available, fall back to instant period
+            if (periodEstMs <= 0) {
+                periodEstMs = instantPeriodMs;
+            }
+
+            // Still unknown -> instant-only
+            if (periodEstMs <= 0) {
+                st.assignedWindowMs = 0;
+                noWindowLines.push_back(
+                    QString("Entity %1 | inst=%2 Hz | period=NA | need=%3 | last signal %4ms ago")
+                        .arg(id)
+                        .arg(hasInstant ? QString::number(instHz, 'f', 3) : "NA")
+                        .arg(m_minSamples)
+                        .arg((staleMs >= 0) ? staleMs : -1)
+                );
+                continue;
+            }
+
+            // --- Decide window NOW ---
+            const int newAssigned = pickWindowByMinSamples(periodEstMs, m_minSamples);
+
+            // --- If it drops out of any window now -> instant-only, period from instant fallback ---
+            if (newAssigned <= 0) {
+                st.assignedWindowMs = 0;
+                periodEstMs = instantPeriodMs;
+
+                noWindowLines.push_back(
+                    QString("Entity %1 | inst=%2 Hz | period~%3ms | need=%4 (no avg window) | last signal %5ms ago")
+                        .arg(id)
+                        .arg(hasInstant ? QString::number(instHz, 'f', 3) : "NA")
+                        .arg((periodEstMs > 0) ? periodEstMs : -1)
+                        .arg(m_minSamples)
+                        .arg((staleMs >= 0) ? staleMs : -1)
+                );
+                continue;
+            }
+
+            // --- Assigned -> update assignment ---
+            st.assignedWindowMs = newAssigned;
+
+            // For display: prefer avg-based period from NEW window if possible
+            const int nNew = countWithinWindow(st, nowMs, newAssigned);
+            if (nNew >= 2) {
+                periodEstMs = (qint64)((double(newAssigned) / double(nNew - 1)) + 0.5);
+            } else if (instantPeriodMs > 0) {
+                periodEstMs = instantPeriodMs;
+            }
+
+            // Avg Hz: count in window / window_s
+            const double avgHz = (double(nNew) / (double(newAssigned) / 1000.0));
+
+            linesByWindow[newAssigned].push_back(
+                QString("Entity %1 | inst=%2 Hz | avg(%3ms)=%4 Hz | N=%5 | periodEst~%6ms | stale=%7ms | need=%8")
+                    .arg(id)
+                    .arg(hasInstant ? QString::number(instHz, 'f', 3) : "NA")
+                    .arg(newAssigned)
+                    .arg(QString::number(avgHz, 'f', 3))
+                    .arg(nNew)
+                    .arg(periodEstMs)
+                    .arg((staleMs >= 0) ? staleMs : -1)
+                    .arg(m_minSamples)
+            );
+        }
+
+        // --- Output: smallest window on top ---
+        QString out;
+        out += "\n================ RATE REPORT ================\n";
+        out += QString("Refresh: %1 ms | minSamples=%2\n").arg(m_minWindowMs).arg(m_minSamples);
+
+        for (int w : m_windowsMs) {
+            out += "\n--------------------------------------------\n";
+            out += QString("WINDOW %1 ms\n").arg(w);
+            out += "--------------------------------------------\n";
+            const auto& lines = linesByWindow[w];
+            if (lines.isEmpty()) out += "(no entities assigned)\n";
+            else for (const auto& s : lines) out += s + "\n";
+        }
+
+        out += "\n--------------------------------------------\n";
+        out += "NO SUITABLE WINDOW (instant only)\n";
+        out += "--------------------------------------------\n";
+        if (noWindowLines.isEmpty()) out += "(none)\n";
+        else for (const auto& s : noWindowLines) out += s + "\n";
+        out += "============================================\n";
+
+        emit reportReady(out, m_badPackets);
+        m_badPackets = 0;
+    }
+
+private:
+    struct EntityState {
+        bool   hasLast = false;
+        qint64 lastArrivalMs = 0;
+        qint64 lastIntervalMs = -1; // dt
+
+        int assignedWindowMs = 0;   // 0 => none
+
+        std::deque<qint64> arrivalsMs;
+    };
+
+    qint64 nowMillis() const {
+        return m_clock.isValid() ? m_clock.elapsed() : 0;
+    }
+
+    void trimOld(EntityState& st, qint64 nowMs) {
+        if (m_maxWindowMs <= 0) return;
+        const qint64 cutoff = nowMs - m_maxWindowMs;
+        while (!st.arrivalsMs.empty() && st.arrivalsMs.front() < cutoff) {
+            st.arrivalsMs.pop_front();
+        }
+    }
+
+    int countWithinWindow(const EntityState& st, qint64 nowMs, int windowMs) const {
+        const qint64 cutoff = nowMs - windowMs;
+        int c = 0;
+        for (auto it = st.arrivalsMs.rbegin(); it != st.arrivalsMs.rend(); ++it) {
+            if (*it < cutoff) break;
+            ++c;
+        }
+        return c;
+    }
+
+    int pickWindowByMinSamples(qint64 periodMs, int minSamples) const {
+        if (periodMs <= 0) return 0;
+
+        const long double requiredMsLd = (long double)periodMs * (long double)minSamples;
+        const qint64 requiredMs = (requiredMsLd > (long double)LLONG_MAX) ? LLONG_MAX : (qint64)requiredMsLd;
+
+        for (int w : m_windowsMs) {
+            if ((qint64)w > requiredMs) return w; // strict >
+        }
+        return 0;
+    }
+
+    // ✅ Protocol: keep same as before
+    quint16 extractEntityId(const QByteArray& payload, bool* ok) const {
+        if (payload.size() < 2) { if (ok) *ok=false; return 0; }
+        const uchar* p = reinterpret_cast<const uchar*>(payload.constData());
+        const quint16 id = qFromBigEndian<quint16>(p);
+        if (ok) *ok=true;
+        return id;
+    }
+
+private:
+    QVector<int> m_windowsMs;
+    int m_minWindowMs = 1000;
+    int m_maxWindowMs = 1000;
+
+    int m_minSamples = 1;
+
+    QTimer* m_timer = nullptr;
+    QElapsedTimer m_clock;
+
+    QHash<quint16, EntityState> m_entities;
+    quint64 m_badPackets = 0;
+};
+
 // entity_rate_meter.h
 #pragma once
 #include <QObject>
