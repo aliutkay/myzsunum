@@ -12,31 +12,30 @@ Register'lar ekteki [DOSYA].rdl dosyasında.
 docs/interfaces.md'den yalnızca "Aracın tanıtım dosyası", "Araç nerede aranır" ve "Başlatma"
 bölümlerini oku. Kilit, periodic_start, burst, config, watch, ayar saklama gibi
 diğer özellikleri kullanma. AXIL Studio'nun kodunu değiştirme.
+
 import datetime, time
 import matplotlib.pyplot as plt
-from IPython.display import display
+from IPython.display import clear_output, display
 
 REG = "UART0.STATUS"   # IP adı.register adı
 LSB = 4                # bit field'ın en düşük biti
 WIDTH = 3              # kaç bit
-SON = 30               # son kaç saniye görünsün
-
-fig, ax = plt.subplots(figsize=(10, 4))
-ekran = display(fig, display_id=True)
+SURE = 30              # son kaç saniye görünsün
 
 try:
     while True:
-        samples = axil.watch_history(REG, since=time.time() - SON)
+        samples = axil.watch_history(REG, since=time.time() - SURE)
         times  = [datetime.datetime.fromtimestamp(t) for t, v in samples]
         values = [(v >> LSB) & ((1 << WIDTH) - 1) for t, v in samples]
 
-        ax.clear()
-        ax.step(times, values, where="post")
-        ax.set_title(f"{REG} [{LSB+WIDTH-1}:{LSB}]")
+        fig, ax = plt.subplots(figsize=(10, 4))
+        ax.step(times, values, where="post", marker=".")
+        ax.set_ylim(-0.5, max(values, default=0) + 0.5)
+        ax.set_title(f"{REG}  nokta: {len(values)}  son: {values[-1] if values else 'yok'}")
         ax.grid(True)
-        ekran.update(fig)
+        clear_output(wait=True)
+        display(fig)
+        plt.close(fig)
         time.sleep(0.5)
 except KeyboardInterrupt:
-    pass
-finally:
-    plt.close(fig)
+    print("durduruldu")
