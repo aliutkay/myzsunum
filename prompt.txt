@@ -12,3 +12,31 @@ Register'lar ekteki [DOSYA].rdl dosyasında.
 docs/interfaces.md'den yalnızca "Aracın tanıtım dosyası", "Araç nerede aranır" ve "Başlatma"
 bölümlerini oku. Kilit, periodic_start, burst, config, watch, ayar saklama gibi
 diğer özellikleri kullanma. AXIL Studio'nun kodunu değiştirme.
+import datetime, time
+import matplotlib.pyplot as plt
+from IPython.display import display
+
+REG = "UART0.STATUS"   # IP adı.register adı
+LSB = 4                # bit field'ın en düşük biti
+WIDTH = 3              # kaç bit
+SON = 30               # son kaç saniye görünsün
+
+fig, ax = plt.subplots(figsize=(10, 4))
+ekran = display(fig, display_id=True)
+
+try:
+    while True:
+        samples = axil.watch_history(REG, since=time.time() - SON)
+        times  = [datetime.datetime.fromtimestamp(t) for t, v in samples]
+        values = [(v >> LSB) & ((1 << WIDTH) - 1) for t, v in samples]
+
+        ax.clear()
+        ax.step(times, values, where="post")
+        ax.set_title(f"{REG} [{LSB+WIDTH-1}:{LSB}]")
+        ax.grid(True)
+        ekran.update(fig)
+        time.sleep(0.5)
+except KeyboardInterrupt:
+    pass
+finally:
+    plt.close(fig)
