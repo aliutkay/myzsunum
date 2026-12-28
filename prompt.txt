@@ -1,0 +1,14 @@
+AXIL Studio'daki [IP ADI] IP'sinin değerlerini anlamlandıran [TOOL KLASÖRÜ] programını
+"IP tool" olarak bağla. Yalnızca bağlantıyı yap: Debug Bridge'den açılsın ve değerleri karttan
+canlı okusun. Başka özellik ekleme, tool'un arayüzünü ve değer çözme mantığını değiştirme.
+Register'lar ekteki [DOSYA].rdl dosyasında.
+
+1. Tool klasörüne axil-interface.json ekle, id'si "[tool_id]" olsun
+   (örnek: ips/uart/interface/axil-interface.json).
+2. Tool'un veri kaynağını sdk/axil_client.py ile değiştir: AxilClient.from_env() ile bağlan,
+   client.read(offset) ile oku. Seri portu tool açmasın.
+3. Okununca temizlenen (onread = rclr) register'ları periyodik okuma.
+
+docs/interfaces.md'den yalnızca "Aracın tanıtım dosyası", "Araç nerede aranır" ve "Başlatma"
+bölümlerini oku. Kilit, periodic_start, burst, config, watch, ayar saklama gibi
+diğer özellikleri kullanma. AXIL Studio'nun kodunu değiştirme.
